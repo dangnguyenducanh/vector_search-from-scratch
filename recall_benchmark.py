@@ -44,9 +44,9 @@ def load_ref(path):
     return ref_search, ref_hnsw
 
 
-def ours(M=16, ef_construction=100):
+def ours(M=16, ef_construction=100, **kw):
     def build(data):
-        idx = HNSWIndex(data.shape[1], M=M, ef_construction=ef_construction)
+        idx = HNSWIndex(data.shape[1], M=M, ef_construction=ef_construction, **kw)
         idx.add(data)
         return lambda q, k, ef: [i for i, _ in idx.search(q, k, ef)]
     return build

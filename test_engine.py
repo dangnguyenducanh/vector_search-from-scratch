@@ -2,6 +2,7 @@
 import os
 import tempfile
 
+import numba
 import numpy as np
 
 from hnsw import HNSWIndex, _links
@@ -115,8 +116,9 @@ def test_delete_repairs_graph():
                for q in queries)
     repaired = _recall(flat, hnsw, queries)
     assert repaired > hits / 1000 - 0.02, (repaired, hits / 1000)  # as good as rebuilding from scratch
-    hnsw.add(data[:5])  # inserting after deletes still works
-    assert hnsw.search(data[0], k=1)[0][0] == 3000
+    ids = hnsw.add(data[:5])  # inserting after deletes reuses the deleted rows
+    assert hnsw.dead[ids].sum() == 0 and set(ids.tolist()) <= set(gone.tolist())
+    assert hnsw.search(data[0], k=1)[0][0] == ids[0] and not _cut_off(hnsw)
 
 
 def _neighbors(idx, u):
@@ -165,6 +167,69 @@ def test_delete_never_cuts_off_live_nodes():
             assert not others or len(_links(idx._g(), idx.entry, lv)) > 0, (case, lv)
 
 
+def test_insert_never_cuts_off_live_nodes():
+    # M=2 on random data: one-at-a-time inserts (paper, hnswlib) leave ~8% of nodes unreachable
+    rng = np.random.default_rng(6)
+    idx = HNSWIndex(8, M=2, ef_construction=16)
+    for size in (1, 5, 400, 1600):  # small and large add() calls
+        idx.add(rng.standard_normal((size, 8)))
+        assert not _cut_off(idx), size
+    live = np.flatnonzero(~idx.dead[: idx.n])
+    assert all(idx.search(idx.vecs[i], k=1, ef=len(live))[0][0] == i for i in live[:300])
+
+
+def test_parallel_build_is_deterministic():
+    rng = np.random.default_rng(7)
+    data = _clustered(4000, 16, rng)
+    built = []
+    for threads in (1, min(4, numba.config.NUMBA_NUM_THREADS)):
+        numba.set_num_threads(threads)
+        idx = HNSWIndex(16, M=8, ef_construction=40)
+        idx.add(data)
+        built.append(idx)
+    numba.set_num_threads(numba.config.NUMBA_NUM_THREADS)
+    a, b = built
+    assert a.entry == b.entry and np.array_equal(a.up[: a.n_up], b.up[: b.n_up])
+    assert all(np.array_equal(getattr(a, x)[: a.n], getattr(b, x)[: b.n]) for x in ("l0", "c0", "levels", "slot"))
+
+
+def test_deleted_rows_are_reused():
+    rng = np.random.default_rng(8)
+    data = rng.standard_normal((500, 16))
+    idx = HNSWIndex(16, M=6)
+    idx.add(data, [f"a{i}" for i in range(500)])
+    gone = rng.choice(500, 200, replace=False)
+    idx.delete(gone)
+    ids = idx.add(data[gone] + 0.01, [f"b{i}" for i in range(200)])
+    assert idx.n == 500 and sorted(ids.tolist()) == sorted(gone.tolist())  # no new rows
+    assert [idx.payloads[i] for i in ids] == [f"b{i}" for i in range(200)]
+    assert all(idx.search(data[g] + 0.01, k=1)[0][0] == i for g, i in zip(gone[:50], ids[:50]))
+    assert not _cut_off(idx) and len(idx) == 500
+    assert idx.add(data[:3]).tolist() == [500, 501, 502]  # no free rows left: append
+
+
+def test_int8_vectors():
+    rng = np.random.default_rng(9)
+    data, queries = _clustered(3000, 32, rng), _clustered(100, 32, rng)
+    flat, q8 = FlatIndex(32), HNSWIndex(32, M=12, ef_construction=80, int8=True)
+    flat.add(data)
+    q8.add(data)
+    assert q8.vecs.dtype == np.int8 and q8.vecs[: q8.n].nbytes * 4 == flat.vecs[: flat.n].nbytes
+    # tight synthetic clusters: int8 rounding alone reorders ~2% of the exact top-10
+    # (exact int8 search: 0.977; HNSW float32 0.966, int8 0.936). AG News loses <= 0.006.
+    assert _recall(flat, q8, queries) > 0.92
+    assert abs(q8.search(queries[0], k=1)[0][1] - flat.search(queries[0], k=1)[0][1]) < 0.01  # ~ cosine
+    exact8 = FlatIndex(32, int8=True)
+    exact8.add(data)
+    hits = sum(len({i for i, _ in flat.search(q, 10)} & {i for i, _ in exact8.search(q, 10)}) for q in queries)
+    assert hits / 1000 > 0.97
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "q8.npz")
+        q8.save(path)
+        back = HNSWIndex.load(path)
+    assert back.int8 and back.vecs.dtype == np.int8 and back.search(queries[1], k=5) == q8.search(queries[1], k=5)
+
+
 def test_duplicate_vectors_keep_their_links():
     data = np.random.default_rng(5).standard_normal((300, 16))
     idx = HNSWIndex(16, M=8, ef_construction=64)
@@ -191,8 +256,8 @@ def test_delete_edge_cases():
         pass
     idx.delete([0, 1, 3])  # empty index again
     assert len(idx) == 0 and idx.search([1, 0, 0, 0]) == []
-    idx.add([[0, 1, 0, 0]])
-    assert idx.search([0, 1, 0, 0], k=1)[0][0] == 4
+    assert idx.add([[0, 1, 0, 0]]).tolist() == [0]  # the first deleted row is reused
+    assert idx.search([0, 1, 0, 0], k=1)[0][0] == 0 and len(idx) == 1
     assert FlatIndex(4).search([1, 0, 0, 0], filter=lambda p: True) == []  # empty index, callable filter
 
 

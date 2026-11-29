@@ -20,6 +20,7 @@ from importlib.metadata import version
 
 import faiss
 import hnswlib
+import numba
 import numpy as np
 
 from hnsw import HNSWIndex
@@ -112,6 +113,7 @@ def main():
     a = p.parse_args()
     os.sched_setaffinity(0, {a.core if a.core is not None else min(os.sched_getaffinity(0))})
     faiss.omp_set_num_threads(1)
+    numba.set_num_threads(1)  # our build is multi-threaded; this table is one core for everyone
     docs, queries = embeddings()
     for n in a.sizes or [len(docs)]:
         run(docs[:n], queries, a.reps)

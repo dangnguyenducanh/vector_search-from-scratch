@@ -23,12 +23,17 @@ def topk(scores, k):
 
 
 class _Store:
-    """Growable float32 matrix of normalized vectors, one payload per row, and a
-    tombstone flag per row. Ids are row numbers: stable, never reused."""
+    """Growable matrix of normalized vectors, one payload per row, and a tombstone
+    flag per row. Ids are row numbers, stable while the row is live; add() fills
+    deleted rows first, so a deleted id can come back as a new vector.
 
-    def __init__(self, dim):
-        self.dim = dim
-        self.vecs = np.empty((0, dim), dtype=np.float32)
+    int8=True stores each vector as int8 codes plus one float32 scale
+    (x ~= codes * scale, scale = max|x| / 127): 4x less memory per vector."""
+
+    def __init__(self, dim, int8=False):
+        self.dim, self.int8 = dim, bool(int8)
+        self.vecs = np.empty((0, dim), dtype=np.int8 if int8 else np.float32)
+        self.scale = np.zeros(0, dtype=np.float32)  # stays empty unless int8
         self.dead = np.zeros(0, dtype=bool)
         self.n = self.n_dead = 0
         self.payloads = []
@@ -36,21 +41,41 @@ class _Store:
     def _grow(self, extra):
         self.vecs = np.pad(self.vecs, ((0, extra), (0, 0)))
         self.dead = np.pad(self.dead, (0, extra))
+        if self.int8:
+            self.scale = np.pad(self.scale, (0, extra))
 
     def _append(self, vecs, payloads):
+        """Store vecs in deleted rows first, then new rows. Returns their ids."""
         vecs = normalize(np.atleast_2d(vecs))
         if vecs.ndim != 2 or vecs.shape[1] != self.dim:
             raise ValueError(f"expected dim {self.dim}, got shape {vecs.shape}")
         if payloads is not None and (isinstance(payloads, str) or len(payloads) != len(vecs)):
             raise ValueError("payloads must be a list with one entry per vector")
-        need = self.n + len(vecs)
+        free = np.flatnonzero(self.dead[: self.n])[: len(vecs)]
+        need = self.n + len(vecs) - len(free)
         if need > len(self.vecs):  # amortized doubling, not a copy per insert
             self._grow(max(need, 2 * len(self.vecs), 1024) - len(self.vecs))
-        start = self.n
-        self.vecs[start:need] = vecs
+        ids = np.concatenate([free, np.arange(self.n, need)])
+        if self.int8:
+            m = np.abs(vecs).max(axis=1)
+            self.scale[ids] = m / 127
+            self.vecs[ids] = np.rint(vecs * (127 / np.maximum(m, 1e-12))[:, None])
+        else:
+            self.vecs[ids] = vecs
+        self.dead[free] = False
+        self.n_dead -= len(free)
         self.n = need
-        self.payloads.extend(payloads if payloads is not None else range(start, need))
-        return range(start, need)
+        payloads = list(payloads) if payloads is not None else ids.tolist()
+        for i, p in zip(free.tolist(), payloads):
+            self.payloads[i] = p
+        self.payloads.extend(payloads[len(free):])
+        return ids
+
+    def _scores(self, rows, q):
+        """Similarity of the stored rows to a normalized float32 query."""
+        if not self.int8:
+            return self.vecs[rows] @ q
+        return (self.vecs[rows] @ q.astype(np.float32)) * self.scale[rows]
 
     def _query(self, query):
         q = normalize(query)
@@ -92,10 +117,11 @@ class FlatIndex(_Store):
     """Exact search: score every vector. Ground truth for HNSW recall."""
 
     def add(self, vecs, payloads=None):
-        self._append(vecs, payloads)
+        """Returns the new ids (deleted rows are reused first)."""
+        return self._append(vecs, payloads)
 
     def search(self, query, k=10, filter=None):
-        scores = self.vecs[: self.n] @ self._query(query)
+        scores = self._scores(slice(0, self.n), self._query(query))
         if filter is not None or self.n_dead:
             allow = self._allowed(filter)
             scores = np.where(allow, scores, -np.inf)

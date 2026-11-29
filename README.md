@@ -1,7 +1,7 @@
 # vector_search-from-scratch
 
 Semantic search engine with an exact index and an HNSW index written from scratch in Python. NumPy stores the vectors and runs exact search, and Numba compiles the graph loops.
-It supports deletes and metadata filters. There is no FAISS, no hnswlib and no vector DB in the engine (both appear only in `ann_benchmark.py`, as the yardstick); the only model is the sentence encoder that turns text into vectors.
+It supports deletes (freed ids are reused), metadata filters, a multi-threaded build and int8-compressed vectors. There is no FAISS, no hnswlib and no vector DB in the engine (both appear only in `ann_benchmark.py`, as the yardstick); the only model is the sentence encoder that turns text into vectors.
 
 Search `"something warm and cozy for winter"` and it returns `"chunky knit sweater for cold days"`: zero shared words, matched on meaning.
 
@@ -15,9 +15,10 @@ text ──> all-MiniLM-L6-v2 ──> 384-d vector ──> L2-normalize once
 pip install -r requirements.txt
 python cli.py build examples/products.txt products.npz
 python cli.py search products.npz "something warm and cozy for winter" -k 3
-python test_engine.py                                          # unit tests (~10s; the first run compiles)
+python test_engine.py                                          # unit tests (~3 s; ~30 s the first time, while Numba compiles)
 python real_benchmark.py                                       # AG News 10k/50k/120k (embeds once, caches in data/)
 python real_benchmark.py 120000 --filters --deletes            # filtered search + delete/repair tables
+python real_benchmark.py 120000 --threads 12 --int8           # parallel build, + int8 vectors
 python recall_benchmark.py --ref ../vector-search-engine       # reference repo's eval, both engines
 python real_benchmark.py 10000 --ref ../vector-search-engine   # AG News 10k, both engines
 python ann_benchmark.py                                        # vs hnswlib + FAISS (pip install hnswlib==0.8.0 faiss-cpu)
@@ -26,11 +27,11 @@ python ann_benchmark.py                                        # vs hnswlib + FA
 ```python
 from hnsw import HNSWIndex
 
-idx = HNSWIndex(dim=384)                                    # M=16, ef_construction=100
-idx.add(vectors, payloads=[{"text": t, "topic": c} for t, c in zip(texts, topics)])
+idx = HNSWIndex(dim=384)                                    # M=16, ef_construction=100; int8=True: 4x smaller vectors
+ids = idx.add(vectors, payloads=[{"text": t, "topic": c} for t, c in zip(texts, topics)])  # all cores
 idx.search(query, k=5, ef=64)                               # [(id, cosine), ...] best first
 idx.search(query, k=5, filter=lambda p: p["topic"] == "Sports")  # or a bool mask over ids
-idx.delete([3, 17])                                         # tombstone + repair the graph
+idx.delete([3, 17])                                         # tombstone + repair; the next add() reuses 3 and 17
 idx.save("index.npz"); idx = HNSWIndex.load("index.npz")
 ```
 
@@ -40,11 +41,12 @@ idx.save("index.npz"); idx = HNSWIndex.load("index.npz")
 |---|---|
 | Normalize every vector once on insert | cosine(a, b) becomes a·b. No magnitudes recomputed per comparison. |
 | Graph in flat int32 arrays. Layer 0 is `n × 2M`; upper layers keep a row only for the ~1/M nodes that reach them | No Python object per link. Each layer is a real graph, and upper layers are sparse long-range "express lanes". |
-| Hot loops compiled with Numba (`@njit`): beam search, neighbor selection, insert, delete repair | The pure-NumPy version of the same algorithm paid Python overhead on every hop: 98 s to build 120k vectors. Compiled, it takes 22 s. |
+| Hot loops compiled with Numba (`@njit`): beam search, neighbor selection, insert, delete repair | The pure-NumPy version of the same algorithm paid Python overhead on every hop: 98 s to build 120k vectors. Compiled, it takes 22 s on one core, 7 s on 12 ([parallel build](#parallel-build)). |
 | Level ~ `floor(-ln U / ln M)` | The paper's m_L = 1/ln M: P(level ≥ l) = M^-l, so ~log_M N layers. |
 | Neighbor selection = diversity heuristic (paper Alg. 4) | Drop a candidate that is closer to a neighbor already kept than to the new node. Links spread out in different directions, so clusters stay connected. Ties are kept, as in hnswlib; otherwise exact duplicates leave a node with one link. |
 | Back-links shrunk with the same heuristic, cap M (2M on layer 0) | Degree stays bounded without cutting the only bridge out of a cluster. |
 | Beam search (`ef`) per layer on insert, greedy above layer 0 on query | The paper's insert/search (Alg. 1, 2, 5). |
+| Optional int8 vectors: one int8 code per dimension + one float32 scale per vector | 4× less memory for the vectors, no training step, works for streaming adds ([int8 vectors](#int8-vectors)). |
 | Persistence: `np.savez` + JSON meta, `allow_pickle=False`; `load()` checks every id, count and shape | Loading a pickle can execute code. The compiled loops don't bounds-check, so a corrupt or crafted file must fail on load, not read past an array. Saves write a temp file and swap it in, so a failed save keeps the old file. |
 
 ## Deletes
@@ -52,19 +54,58 @@ idx.save("index.npz"); idx = HNSWIndex.load("index.npz")
 `delete(ids)` tombstones the ids and repairs the graph in the same call:
 
 1. **Local repair** (as in FreshDiskANN). Every live node that linked to a deleted node takes that node's live neighbors as candidates instead, re-pruned with the same heuristic. Deleted nodes lose all their links, so a search never walks through one.
-2. **Connectivity check.** One pass finds the entry's component on layer 0: the nodes the entry reaches that can also walk back to it. Every other live node (an orphan, a dead end, an island that the local repair left behind) is re-inserted with links into the component. If no member has room for the link back, the node is spliced into its nearest member's link `a → b` as `a → u → b`, so no existing path breaks.
+2. **Connectivity check**, the same one every `add()` ends with ([below](#connectivity-after-every-add-and-delete)).
 3. If the entry point was deleted, the highest remaining node takes over. An entry left without links on a layer is re-linked there.
 
-After every delete, every live node is reachable from the entry and can walk back to it. The tests cover the cases that broke a first version: everything around the entry deleted, everything around an upper-layer node deleted, 95% of the index deleted, and duplicate vectors. A fuzzer ran 3,000 random add/delete/filter/save/load sequences on the final code (2–8 dims, M down to 2, duplicate and zero vectors) without a violation. Ids are never reused, and deleted vectors stay in memory until you rebuild.
+The tests cover the cases that broke a first version: everything around the entry deleted, everything around an upper-layer node deleted, 95% of the index deleted, and duplicate vectors.
+
+**Freed ids are reused.** A deleted node has no links in or out after the repair, so its row is an empty slot: the next `add()` writes new vectors there first (and returns their ids), and the arrays only grow once no slot is free. Delete 200 of 500 and add 200: the index stays at 500 rows. A deleted id can therefore come back as a different document; keep your own key in the payload if you hold on to ids.
 
 **AG News 120k, ef=64**, recall@10 against exact top-10 over the live documents (`real_benchmark.py 120000 --deletes`):
 
 | deleted | repair in place | recall | rebuild from scratch | recall |
 |---:|---:|---:|---:|---:|
-| 10% | 1.2 s | 0.980 | 23.0 s | 0.983 |
-| 50% | 1.3 s | 0.973 | 9.9 s | 0.986 |
+| 10% | 1.1 s | 0.978 | 20.6 s | 0.983 |
+| 50% | 1.3 s | 0.972 | 9.8 s | 0.985 |
 
-Repair is 7–20× faster than a rebuild and loses 0.003–0.013 recall. The gap grows with smaller M or lower ef. Each `delete()` call scans the graph once, so batch your deletes.
+Both on one thread. Repair is 7–19× faster than a rebuild and loses 0.005–0.013 recall. The gap grows with smaller M or lower ef. Each `delete()` call scans the graph once, so batch your deletes.
+
+## Parallel build
+
+`add()` inserts in batches on all of Numba's threads (`numba.set_num_threads` to limit), with no locks:
+
+1. **Search.** Each new node searches the graph as it was before the batch and sets its own links. Nothing links to a batch node yet, so no thread ever reads a list another thread is writing. Each thread has its own visited array.
+2. **Back-links.** The new links are grouped by target, and one thread rewrites each target's list (shrunk with the same heuristic when it overflows).
+
+The graph is bit-identical for any thread count (a test checks 1 vs 4 threads), and a batch of one node is exactly the one-at-a-time insert. The cost: a node can't link to its own batch mates. Batches grow with the index (prefix doubling, as in ParlayANN), capped at a fraction of it. **AG News 120k, build on 12 threads**:
+
+| batch cap | build | recall@10, ef = 16 / 32 / 64 / 128 |
+|---|---:|---|
+| 1 node (one-at-a-time) | 23.7 s | 0.917 / 0.960 / 0.982 / 0.994 |
+| **0.1% (default)** | 6.2 s | 0.913 / 0.959 / 0.982 / 0.994 |
+| 0.3% | 5.4 s | 0.910 / 0.959 / 0.981 / 0.992 |
+| 1% | 4.9 s | 0.907 / 0.953 / 0.978 / 0.992 |
+
+With the default cap, 4 threads build 120k in 8.1 s and 12 threads in 6.2–7.0 s, against 20–22 s on one (a shared machine at load 8–15, so it does not scale past ~4 threads here). Recall is within 0.004 of one-at-a-time inserts. Queries run one at a time on one thread, as before.
+
+## Connectivity after every add and delete
+
+The paper's insert can cut nodes off: when a back-link list is full and pruned, the new node (or one already there) can lose its last in-link. hnswlib leaves those nodes unreachable. After inserting AG News one node at a time, 0 of 120k nodes are cut off at M=16, but 310 of 120k are at M=4 and 1,677 of 20k at M=2. Some of them still have in-links, but only from an island the entry can't reach, so a check for zero in-degree would miss them.
+
+So `add()` and `delete()` both end with the same pass. It finds the entry's component on layer 0: the nodes the entry reaches that can also walk back to it. Every other live node (an orphan, a dead end, an island) is re-inserted with links into the component. If no member has room for the link back, the node is spliced into its nearest member's link `a → b` as `a → u → b`, so no existing path breaks.
+
+After every `add()` and `delete()`, every live node is reachable from the entry and can walk back to it. A fuzzer ran ~140,000 random add/delete/filter/save/load sequences on the final code (2–8 dims, M down to 2, duplicate and zero vectors, int8, 1–4 threads) without a violation. The pass scans the whole graph: ~22 ms at 120k, nothing next to a bulk add, but it dominates a one-vector `add()`. Batch your adds, as with deletes.
+
+## int8 vectors
+
+`HNSWIndex(dim, int8=True)` (or `FlatIndex`) stores each normalized vector as int8 codes and one float32 scale: x ≈ codes × max|x| / 127. Search decodes on the fly in the compiled dot product, so nothing is trained and streaming adds need no refit. Queries stay float32. **AG News 120k**, M=16, recall@10 · ms/query on one thread (`real_benchmark.py 120000 --threads 12 --int8`):
+
+| vectors | memory | ef=16 | ef=32 | ef=64 | ef=128 |
+|---|---:|---|---|---|---|
+| float32 | 176 MiB | 0.913 · 0.08 | 0.959 · 0.09 | 0.982 · 0.15 | 0.994 · 0.27 |
+| int8 | 44 MiB | 0.911 · 0.07 | 0.959 · 0.07 | 0.976 · 0.10 | 0.989 · 0.18 |
+
+The graph itself is another 17 MiB either way. int8 costs 0.002–0.006 recall and is about a third faster at ef ≥ 64, because each hop reads a quarter of the bytes. Data with tight clusters loses more: on the synthetic clusters in the tests, int8 rounding alone reorders ~2% of the exact top-10. Scores come back as approximate cosines (±0.01).
 
 ## Metadata filtering
 
@@ -101,23 +142,22 @@ The planner picks the faster path in every row. The worst query it serves is 1.0
 
 **Speed and recall vs hnswlib and FAISS.** AG News 120k × 384, `M=16, ef_construction=100` for all three,
 1 pinned core, one query per call through each library's Python API, recall@10 against exact top-10 (`python ann_benchmark.py`).
-Two runs on a busy shared machine (load 30–35); each cell is recall · the range of the two runs' medians:
+Each engine is timed interleaved with the others, 5 passes, median shown; one run on a shared machine at load ~8:
 
 | | this repo (Numba) | hnswlib 0.8.0 (C++) | FAISS 1.16.0 `IndexHNSWFlat` (C++) |
 |---|---:|---:|---:|
-| build | 31.6–33.7 s | 45.6–51.0 s | 33.5–38.7 s |
-| ef=16 | 0.917 · 70–78 µs | 0.914 · 88–98 µs | 0.922 · 64–68 µs |
-| ef=32 | 0.960 · 120–131 µs | 0.957 · 187–193 µs | 0.962 · 87–89 µs |
-| ef=64 | 0.982 · 197–285 µs | 0.982 · 230–397 µs | 0.983 · 171–240 µs |
-| ef=128 | 0.994 · 380–393 µs | 0.995 · 443–459 µs | 0.991 · 308–438 µs |
-| exact search, 1 query | NumPy 13.7–15.9 ms | | `IndexFlatIP` 14.7–16.9 ms |
+| build, 1 core | 21.2 s | 24.6 s | 20.0 s |
+| ef=16 | 0.913 · 59 µs | 0.914 · 63 µs | 0.922 · 44 µs |
+| ef=32 | 0.959 · 87 µs | 0.957 · 96 µs | 0.962 · 68 µs |
+| ef=64 | 0.982 · 143 µs | 0.982 · 163 µs | 0.983 · 118 µs |
+| ef=128 | 0.994 · 255 µs | 0.995 · 282 µs | 0.991 · 212 µs |
+| exact search, 1 query | NumPy 8.7 ms | | `IndexFlatIP` 8.5 ms |
 
-- **Same graph quality.** Recall is within 0.005 of both libraries at every ef.
-- **Speed: between the two C++ libraries.** Faster than hnswlib in every cell of both runs, and builds as fast as FAISS.
-  FAISS answers queries 10–30% faster than this repo at ef 16–64; at ef=128 the two runs split (308 vs 438 µs against ~385 µs here).
+- **Same graph quality.** Recall is within 0.009 of both libraries at every ef.
+- **Speed: between the two C++ libraries.** Queries are 6–12% faster than hnswlib's and 20–34% slower than FAISS's.
+  On one core it builds faster than hnswlib and 6% slower than FAISS; with all cores the build runs in parallel ([parallel build](#parallel-build)).
 - **Exact search** with one NumPy matmul is as fast as FAISS's flat index for a single query.
-- Absolute times here are ~1.5× the [benchmark table](#benchmark-120k-ag-news-articles-real-sentence-embeddings) below,
-  which ran on a quieter machine; compare within this table only.
+- An earlier run at load 30–35 had the same order everywhere except ef=128 (FAISS 308–438 µs, this repo ~385 µs).
 
 ## Benchmark: 120k AG News articles, real sentence embeddings
 
@@ -127,16 +167,16 @@ one query at a time, and the baseline is a vectorized NumPy matmul + `argpartiti
 
 | vectors | build | exact ms/query | ef=16 | ef=32 | ef=64 | ef=128 |
 |---:|---:|---:|---|---|---|---|
-| 10k | 0.9s | 0.37 | 0.955 · 0.03 ms · 12× | 0.985 · 0.04 ms · 9× | 0.994 · 0.06 ms · 6× | 0.998 · 0.11 ms · 3× |
-| 50k | 7.4s | 3.79 | 0.925 · 0.05 ms · 76× | 0.973 · 0.09 ms · 42× | 0.989 · 0.14 ms · 27× | 0.996 · 0.24 ms · 16× |
-| 120k | 22s | 9.05 | 0.917 · 0.06 ms · 150× | 0.960 · 0.10 ms · 90× | **0.982 · 0.15 ms · 60×** | 0.994 · 0.28 ms · 32× |
+| 10k | 0.8s | 0.35 | 0.955 · 0.03 ms · 12× | 0.985 · 0.03 ms · 12× | 0.994 · 0.05 ms · 7× | 0.998 · 0.09 ms · 4× |
+| 50k | 6.6s | 3.40 | 0.926 · 0.05 ms · 68× | 0.972 · 0.07 ms · 49× | 0.989 · 0.12 ms · 28× | 0.996 · 0.20 ms · 17× |
+| 120k | 22s | 8.54 | 0.913 · 0.06 ms · 140× | 0.959 · 0.10 ms · 85× | **0.982 · 0.15 ms · 57×** | 0.994 · 0.27 ms · 32× |
 
-Each cell is recall@10 · HNSW latency · speedup over exact search. Latencies are rounded to 0.01 ms, so the speedups below 0.1 ms are approximate.
+Each cell is recall@10 · HNSW latency · speedup over exact search (`real_benchmark.py --threads 1`). Latencies are rounded to 0.01 ms, so the speedups below 0.1 ms are approximate. The machine was shared (load 8–15): the 120k row is the best of two runs, and the other gave 0.07 / 0.11 / 0.18 / 0.27 ms.
 
-- **Exact search is linear, HNSW is close to logarithmic.** From 10k to 120k vectors, exact search gets 24× slower; HNSW at ef=64 gets 2.5× slower.
-- **Compiling the loops changed where HNSW wins.** The pure-NumPy version only tied a good brute force at 10k, because it paid Python overhead on every hop. Compiled, it is 6× faster at 10k, and at 120k ef=64 it went from 0.52 ms to 0.15 ms.
+- **Exact search is linear, HNSW is close to logarithmic.** From 10k to 120k vectors, exact search gets 24× slower; HNSW at ef=64 gets 3× slower.
+- **Compiling the loops changed where HNSW wins.** The pure-NumPy version only tied a good brute force at 10k, because it paid Python overhead on every hop. Compiled, it is 7× faster at 10k, and at 120k ef=64 it went from 0.52 ms to 0.15 ms.
 - **ef is the recall/latency setting.** It is chosen per query, with no rebuild.
-- **Fine print.** If you batch queries, exact search drops to ~1.15 ms/query on one thread (one matrix-matrix multiply), so HNSW's edge over batched exact search is ~8× at ef=64, not 60×. About 3% of the test articles are near-duplicate wire re-posts of training articles.
+- **Fine print.** If you batch queries, exact search drops to ~1.15 ms/query on one thread (one matrix-matrix multiply), so HNSW's edge over batched exact search is ~8× at ef=64, not 57×. About 3% of the test articles are near-duplicate wire re-posts of training articles.
 
 ## Head-to-head with the reference repo
 
@@ -172,8 +212,8 @@ What the comparison shows:
 
 ```
 vector_search-from-scratch/
-├── search.py            # vector store (tombstones, filter masks) + exact FlatIndex (one matmul + argpartition)
-├── hnsw.py              # HNSWIndex: array graph, Numba loops, diversity heuristic, deletes + repair, filters, .npz save/load
+├── search.py            # vector store (tombstones, slot reuse, int8 codes, filter masks) + exact FlatIndex (one matmul + argpartition)
+├── hnsw.py              # HNSWIndex: array graph, Numba loops, parallel batch insert, connectivity check, deletes + repair, filters, int8, .npz save/load
 ├── real_benchmark.py    # AG News real embeddings: recall@10 + latency vs exact; --filters, --deletes, --ref
 ├── recall_benchmark.py  # the reference repo's eval protocol on both engines (--ref)
 ├── ann_benchmark.py     # this repo vs hnswlib and FAISS: build, recall@10, latency, exact search
@@ -186,10 +226,9 @@ vector_search-from-scratch/
 
 ## Not built (yet)
 
-- Reusing deleted slots. Deleted vectors stay in memory until a rebuild.
-- Multi-threaded build. The compiled loops run on one core.
-- Vector compression (PQ / int8).
-- Connectivity checks on insert. Like the paper and hnswlib, insert can leave a rare unreachable node; `delete()` fixes those too.
+- Product quantization. int8 is the only compression: 4×, where PQ would get 16–64× at a larger recall cost and needs a training step.
+- An incremental connectivity check. Each `add()` and `delete()` scans the whole graph once (~22 ms at 120k), so many one-vector adds are slow; batch them.
+- Parallel delete repair and parallel queries. Only the build uses more than one core.
 
 ## Stack
 

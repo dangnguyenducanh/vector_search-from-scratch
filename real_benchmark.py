@@ -3,6 +3,8 @@
 python real_benchmark.py                                   # sizes 10k / 50k / 120k, this engine
 python real_benchmark.py 10000 --ref ../vector-search-engine  # + the reference engine, same eval
 python real_benchmark.py 120000 --filters --deletes        # filtered search + delete/repair tables
+python real_benchmark.py 120000 --threads 12 --int8        # parallel build, + an int8 row
+Builds use --threads (default 1); queries always run one at a time on one thread.
 Embeddings are cached in data/ so re-runs skip the model.
 """
 import os
@@ -13,6 +15,7 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 import argparse
 import time
 
+import numba
 import numpy as np
 
 from hnsw import HNSWIndex
@@ -98,7 +101,10 @@ def main():
     p.add_argument("--ref", help="path to a clone of roridemonslayer/vector-search-engine")
     p.add_argument("--filters", action="store_true", help="filtered-search table (random tag, selectivity sweep)")
     p.add_argument("--deletes", action="store_true", help="delete 10%% / 50%%: repair vs rebuild")
+    p.add_argument("--threads", type=int, default=1, help="threads for the HNSW build (queries use one)")
+    p.add_argument("--int8", action="store_true", help="also evaluate int8-compressed vectors")
     a = p.parse_args()
+    numba.set_num_threads(a.threads)
     ref = load_ref(a.ref) if a.ref else None
     docs, queries = embeddings()
 
@@ -115,6 +121,8 @@ def main():
             print(f"exact, pure Python (reference):  {ms:.2f} ms/query  (20 queries)")
         header(K)
         evaluate("ours M=16 efC=100 (default)", ours(), data, queries, truth, K, EFS)
+        if a.int8:
+            evaluate("ours int8", ours(int8=True), data, queries, truth, K, EFS)
         if ref:
             evaluate("ours M=8 efC=40 (matched)", ours(M=8, ef_construction=40), data, queries, truth, K, EFS)
             evaluate("reference M=8 efC=40", theirs(ref[1]), data, queries, truth, K, EFS)

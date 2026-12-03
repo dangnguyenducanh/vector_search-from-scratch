@@ -178,36 +178,6 @@ Each cell is recall@10 · HNSW latency · speedup over exact search (`real_bench
 - **ef is the recall/latency setting.** It is chosen per query, with no rebuild.
 - **Fine print.** If you batch queries, exact search drops to ~1.15 ms/query on one thread (one matrix-matrix multiply), so HNSW's edge over batched exact search is ~8× at ef=64, not 57×. About 3% of the test articles are near-duplicate wire re-posts of training articles.
 
-## Head-to-head with the reference repo
-
-[roridemonslayer/vector-search-engine](https://github.com/roridemonslayer/vector-search-engine) is a pure-Python HNSW that inspired this one.
-Both engines run on the same machine and the same data, and they are scored against the same exact top-k. Both use the reference's
-build settings (8 links per insert, cap 16, ef_construction=40). Here that is `HNSWIndex(M=8, ef_construction=40)`, since M0 = 2M = 16.
-`--ref PATH` loads the reference's own `search.py`/`hnsw.py` unmodified.
-
-**Real embeddings: 10k AG News articles, 500 queries, recall@10** (`real_benchmark.py 10000 --ref`)
-
-| ef | this repo | reference | query speedup |
-|---:|---|---|---:|
-| 16 | **0.905** · 0.02 ms | 0.623 · 4.77 ms | ~240× |
-| 32 | **0.954** · 0.03 ms | 0.793 · 6.71 ms | ~220× |
-| 64 | **0.974** · 0.04 ms | 0.903 · 9.76 ms | ~240× |
-| 128 | **0.989** · 0.07 ms | 0.959 · 15.2 ms | ~220× |
-
-Build time: 0.3 s vs 77.8 s. Exact search: 0.34 ms (NumPy) vs 203 ms (the reference's pure-Python brute force).
-
-**The reference's own eval: random 32-d vectors, 50 queries, recall@5** (`recall_benchmark.py --ref`)
-
-| n | ef | this repo | reference |
-|---:|---:|---|---|
-| 1000 | 10 / 25 / 50 / 100 | 0.664 / 0.892 / 0.964 / 0.996 · 0.01–0.03 ms | 0.644 / 0.880 / 0.976 / 0.996 · 0.36–1.42 ms |
-| 5000 | 10 / 25 / 50 / 100 | 0.468 / 0.732 / 0.876 / 0.960 · 0.01–0.04 ms | 0.392 / 0.704 / 0.864 / 0.944 · 0.47–2.27 ms |
-
-What the comparison shows:
-- **On uniform random vectors the two graphs are about equal.** At 1k the recall differences fall inside the noise of a 50-query eval (bootstrap 95% CI ±0.04–0.07), and the reference wins at ef=50. At 5k this repo leads by 0.01–0.08 in this run. That data has no clusters, so neighbor diversity has little to fix. The query speedup there (~35–55×) comes from compiled code.
-- **On real, clustered embeddings the graph quality differs.** At the same settings this repo gets 0.91 recall at ef=16, against 0.62 for the reference. The likely cause is that keeping only the 16 nearest links walls clusters off from each other, while picking diverse links keeps them connected. Per-layer link lists also differ from the reference, and no ablation separates the two effects.
-- **The reference's "HNSW beats brute force" depends on its baseline.** At 5k × 32-d, NumPy exact search takes 0.02 ms: about as fast as this repo's HNSW, and 20× faster than the reference's. The reference's HNSW only wins against its own pure-Python brute force (10 ms).
-
 ## Project structure
 
 ```
